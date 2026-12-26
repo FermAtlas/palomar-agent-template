@@ -104,6 +104,40 @@ class Decisions(unittest.TestCase):
                 self.simulate({"con-ron": [first, accepted]}, ["con-ron", "con-ron", "nanoda_bin"])
                 self.assertEqual(os.environ["LEAN_STACK_SIZE_KB"], "55")
 
+    def test_one_scheduling_note_before_capacity(self):
+        note = ("con-ron: 2 declarations hoisted ahead of the pinned Nat operations "
+                "they ground: Nat.mul._f, Nat.mul\n")
+        accepted = (0, "con-ron: accepted 7 declarations (--verified)")
+        for code, reason in [
+            (-6, "thread 'main' has overflowed its stack\nfatal runtime error: stack overflow, aborting"),
+            (-6, "memory allocation of 10 bytes failed"),
+            (2, "con-ron: declined: term does not fit a 64-bit word"),
+            (3, "con-ron: error: fuel exhausted: x"),
+        ]:
+            first = (code, note + reason + "\n")
+            with self.subTest(reason=reason):
+                self.calls.clear()
+                self.simulate({"con-ron": [first, accepted]}, ["con-ron", "con-ron", "nanoda_bin"])
+                for second in (first, (1, note + "con-ron: invalid: bad"), "timeout"):
+                    self.calls.clear()
+                    self.simulate({"con-ron": [first, second]}, ["con-ron", "con-ron"], True)
+                for bad in (note + note + reason, note.replace("2 declarations", "1 declarations") + reason,
+                            note + reason + "\ncon-ron: invalid: bad", note + reason + "\nunknown",
+                            note + "con-ron: stats: surprise\n" + reason,
+                            note + reason + "\n" + accepted[1], reason + "\n" + note):
+                    with self.assertRaises(kernel.VerificationError):
+                        kernel.classify("con-ron", code, "", bad)
+                for wrong in (1, 0, 137):
+                    with self.assertRaises(kernel.VerificationError):
+                        kernel.classify("con-ron", wrong, "", first[1])
+                with self.assertRaises(kernel.VerificationError):
+                    kernel.classify("con-ron", code, accepted[1], first[1])
+        for failure in ((2, "con-ron: declined: unsupported"), (3, "con-ron: error: internal"),
+                        (-6, "memory allocation of 10 bytes failed\nfatal runtime error: stack overflow"),
+                        (3, "con-ron: error: fuel exhausted: x con-ron: invalid: bad")):
+            self.calls.clear()
+            self.simulate({"con-ron": (failure[0], note + failure[1])}, ["con-ron"], True)
+
     def test_retry_does_not_hide_failures(self):
         for last in ["timeout", (1, "con-ron: invalid: bad"), (2, "con-ron: declined: x"),
                      (3, "con-ron: error: fuel exhausted: x"), (0, "")]:

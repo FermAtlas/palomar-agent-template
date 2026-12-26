@@ -65,6 +65,10 @@ repo "$work/r1"
 run "$work/r1" --source-dir "$work/t1"
 expect "same version exits 0" "$code" 0
 expect "same version commits nothing" "$(commits "$work/r1")" 1
+run "$work/r1" --check --tag v0.3.0 --source-dir "$work/t2"
+expect "mismatched tag and version stop before update" "$code" 1
+shows "mismatch identifies both versions" "tag v0.3.0 holds template version 0.2.0"
+expect "mismatch leaves the old version" "$(version "$work/r1")" 0.1.0
 
 # 2. A newer version is applied, committed on its own, and touches only guidance files.
 repo "$work/r2"
