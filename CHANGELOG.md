@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Use Lean and Mathlib v4.37.1 for new projects. Preserve the upstream dependency lock.
+- Recognize the Rust stack overflow suffix and a counted Nat scheduling note on timeout. Keep ambiguous diagnostics blocking.
+- Show bounded refusal details and retain private recovery information across interruptions. Verify the tag target before cleanup. Support manual metadata without a model list.
 - Pin both preflights to PalomarSubmission `e6254aed82dfc3bace3b4a7109c2c29a1cca56e8`. Require explicit owner relationship and con-ron acceptance. Replace `--con-leche-timeout` with `--con-ron-retry-timeout`. Keep local resource limits and the Linux Comparator sandbox.
 - Add private, commit-bound submission previews and an optional source reference. The interactive fallback now requires relationship and target arguments. Browser submission stays owner-led.
 - Existing proofs, workflows and helpers stay pinned. Review migrations separately before using new instructions in older projects.

@@ -71,6 +71,8 @@ class Decisions(unittest.TestCase):
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
             if result == "mixed timeout":
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=b"con-ron: invalid: x")
+            if isinstance(result, dict):
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], **result)
             return subprocess.CompletedProcess(argv, result[0], "", result[1])
 
         log = io.StringIO()
@@ -108,6 +110,26 @@ class Decisions(unittest.TestCase):
             self.calls.clear()
             with self.subTest(last=last):
                 self.simulate({"con-ron": ["timeout", last]}, ["con-ron", "con-ron"], True)
+
+    def test_precise_overflow_and_quiet_timeout_retry_once(self):
+        ok = (0, "con-ron: accepted 7 declarations (--verified)")
+        note = (b"con-ron: 2 declarations hoisted ahead of the pinned Nat operations "
+                b"they ground: Nat.mul._f, Nat.mul\n")
+        overflow = "thread 'main' has overflowed its stack\nfatal runtime error: stack overflow, aborting"
+        for first in [(-6, overflow), {"stderr": note}, {"stderr": note.decode()}]:
+            self.calls.clear()
+            self.simulate({"con-ron": [first, ok]}, ["con-ron", "con-ron", "nanoda_bin"])
+        for first in [(-6, overflow + " more"), (-6, overflow + "\ncon-ron: invalid: x"),
+                      {"stderr": note + b"con-ron: invalid: x"}, {"stderr": note * 2},
+                      {"stderr": note.replace(b"2 declarations", b"1 declarations")},
+                      {"stderr": note, "output": b"con-ron: invalid: x"},
+                      {"stderr": note + b"\xff"}, {"stderr": b"con-ron: stats: invalid: x"}]:
+            self.calls.clear()
+            self.simulate({"con-ron": first}, ["con-ron"], True)
+        self.calls.clear()
+        self.simulate({"con-ron": [{"stderr": note}] * 2}, ["con-ron", "con-ron"], True)
+        self.calls.clear()
+        self.simulate({"nanoda_bin": {"stderr": note}}, ["con-ron", "nanoda_bin"], True)
 
     def test_unknown_and_unsupported_stop(self):
         for result in ["mixed timeout", (2, "con-ron: declined: feature"),

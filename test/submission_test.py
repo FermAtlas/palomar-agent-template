@@ -22,7 +22,7 @@ PRIVATE = "synthetic-private-only"
 
 # The child's PATH contains no real curl or gh. Unexpected calls are errors.
 FAKE = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, signal, sys
 from pathlib import Path
 cmd = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -31,7 +31,13 @@ with open("calls", "a") as f:
     f.write(json.dumps([cmd, *args]) + "\n")
 if cmd == "curl":
     assert args[:1] == ["-q"] and "@-" in args and "-L" not in args
+    assert "--fail-with-body" in args and args[args.index("--write-out")+1] == "\n%{http_code}\n%header{retry-after}"
     body = json.load(sys.stdin)
+    if os.environ.get("REJECT") and args[-1].endswith("/" + os.environ.get("AT", "submit")):
+        print(os.environ["BODY"])
+        print(os.environ["REJECT"])
+        print(os.environ.get("DELAY",""), end="")
+        sys.exit(22)
     if args[-1] == "https://submit.palomar-registry.org/api/submit":
         Path("sent").write_text(json.dumps(body))
         print('{"pending_secret":"synthetic-private-only","challenge":"fixture123"}')
@@ -42,21 +48,42 @@ if cmd == "curl":
             print("synthetic-private-only", file=sys.stderr)
             sys.exit(22)
         print('{"access_token":"synthetic-private-only","submission_id":"fixture"}')
-    print("200", end="")
+    print("200")
 elif cmd == "gh":
     assert args[:4] == ["api","--hostname","github.com","-X"]
+    ref = "refs/tags/palomar-verify-fixture123"
+    sha = json.loads(Path("sent").read_text())["commit"]
+    marker = Path(".palomar/intake-pending").read_text()
+    assert "private-only" not in marker
     if args[4] == "POST":
         data = json.load(sys.stdin)
         if args[5] == "gists":
             assert data == {"public":False,"files":{"palomar.txt":{"content":"fixture123"}}}
+            assert "possible_gist" in marker
+            if os.environ.get("SIGNAL"):
+                os.kill(os.getppid(), getattr(signal, os.environ["SIGNAL"]))
+            if os.environ.get("LOST_GIST"):
+                sys.exit(1)
             print('{"id":"abcdef123","public":false}')
         else:
             assert args[5] == "repos/Example/fixture/git/refs"
             assert data["ref"] == "refs/tags/palomar-verify-fixture123"
             assert data["sha"] == json.loads(Path("sent").read_text())["commit"]
+            assert "tags/palomar-verify-fixture123" in marker
+            if os.environ.get("LOST_TAG"):
+                sys.exit(1)
+            print(json.dumps(dict(ref=ref,object=dict(sha=sha))))
+    elif args[4] == "GET":
+        assert args[5] == "repos/Example/fixture/git/ref/tags/palomar-verify-fixture123"
+        print(json.dumps(dict(ref=ref,object=dict(sha="0"*40 if os.environ.get("MOVED") else sha))))
     else:
         assert args[4] == "DELETE" and args[5] in (
             "repos/Example/fixture/git/refs/tags/palomar-verify-fixture123","gists/abcdef123")
+        if args[5].startswith("repos/"):
+            if os.environ.get("FAIL_TAG_DELETE"):
+                sys.exit(1)
+            if os.environ.get("CTRL_C"):
+                os.kill(os.getppid(), signal.SIGINT)
 else:
     sys.exit(99)
 '''
@@ -145,6 +172,18 @@ class Submission(unittest.TestCase):
         self.assertEqual(full["Palomar"]["divergences"], "No wiring uniqueness")
         self.assertTrue(full["Palomar"]["identity_lookup"].endswith(
             hashlib.sha256(b"example/fixture\0\0comparator.json").hexdigest() + ".json"))
+
+    def test_manual_models_may_be_omitted(self):
+        self.metadata["automation"]["methods"] = [{"method": "manual"}]
+        self.freeze()
+        self.assertEqual(self.preview()["Palomar"]["methods"], [{"method":"manual", "models":[]}])
+        self.check_delivery("maintainer", "new")
+
+    def test_missing_or_malformed_model_data(self):
+        for record in ({"method":"agent"}, {"method":"manual", "models":"bad"}):
+            self.metadata["automation"]["methods"] = [record]
+            self.freeze()
+            self.assertIn("model list", self.preview(ok=False))
 
     def test_pin_drift(self):
         (self.root / "Challenge.lean").write_text("changed")
@@ -235,7 +274,7 @@ class Submission(unittest.TestCase):
         calls = (self.root / "calls").read_text()
         events = [json.loads(line) for line in calls.splitlines()]
         self.assertEqual([event[-1].split("/")[-1] if event[0] == "curl" else event[5]
-                          for event in events], ["submit", "POST", "POST", "verify", "DELETE", "DELETE"])
+                          for event in events], ["submit", "POST", "POST", "verify", "GET", "DELETE", "DELETE"])
         self.assertNotIn(PRIVATE, calls)
         receipt = self.root / ".palomar/token"
         if fail:
@@ -257,6 +296,91 @@ class Submission(unittest.TestCase):
 
     def test_ambiguous_delivery_no_retry(self):
         self.check_delivery("approved", "new", fail=True)
+
+    def held(self, **settings):
+        self.env.update(settings)
+        args = [REPO, self.sha, "maintainer", "new"]
+        p = self.fallback(args, answer="maintainer")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Do not resubmit", p.stderr)
+        marker = self.root / ".palomar/intake-pending"
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(PRIVATE, marker.read_text())
+        calls = self.root / "calls"
+        before = calls.read_bytes()
+        self.assertNotEqual(self.fallback(args, answer="maintainer").returncode, 0)
+        self.assertEqual(calls.read_bytes(), before)
+        events = [json.loads(line) for line in before.splitlines()]
+        return p.stderr, marker.read_text(), events
+
+    def refusal(self, status, **opts):
+        body = json.dumps(dict(error=PRIVATE, detail=PRIVATE, problems=[PRIVATE],
+                               pending_secret=PRIVATE, access_token=PRIVATE, **opts))
+        err, _, events = self.held(REJECT=str(status), BODY=body, DELAY="123",
+                                   AT="verify" if status == 409 else "submit")
+        self.assertIn(f"HTTP {status}", err)
+        self.assertFalse((self.root / ".palomar/token").exists())
+        self.assertEqual(len(events), 7 if status == 409 else 1)
+        return err
+
+    def test_bad_input(self):
+        self.assertIn("problem_count=1", self.refusal(400))
+
+    def test_duplicate_after_verification(self):
+        err = self.refusal(409, existing_submission_id="1234abcdef56", proof_consumed=True)
+        self.assertIn("existing_submission_id=1234abcdef56", err)
+        self.assertIn("proof_consumed=true", err)
+
+    def test_rate_limit(self):
+        self.assertIn("retry_after_seconds=123", self.refusal(429))
+
+    def test_unavailable(self):
+        err = self.refusal(503, proof_consumed="unknown")
+        self.assertIn("proof_consumed=unknown", err)
+        self.assertIn("retry_after_seconds=123", err)
+
+    def test_bad_fields_never_echo(self):
+        err, _, _ = self.held(REJECT="409", BODY=json.dumps(dict(existing_submission_id=PRIVATE,
+                              proof_consumed=PRIVATE)), DELAY=PRIVATE)
+        self.assertNotIn("existing_submission_id", err)
+
+    def test_lost_tag_response_never_deletes_uncertain_ref(self):
+        _, marker, events = self.held(LOST_TAG="1")
+        self.assertIn("tags/palomar-verify-fixture123", marker)
+        self.assertEqual(len(events), 2)
+
+    def test_lost_gist_response_retains_lookup(self):
+        _, marker, events = self.held(LOST_GIST="1")
+        self.assertIn("possible_gist", marker)
+        self.assertIn("palomar-verify-fixture123", marker)
+        self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE"])
+
+    def check_interruption(self, sig):
+        _, marker, events = self.held(SIGNAL=sig)
+        self.assertIn("abcdef123", marker)
+        self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE", "DELETE"])
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_terminate_after_gist(self):
+        self.check_interruption("SIGTERM")
+
+    def test_hangup_after_gist(self):
+        self.check_interruption("SIGHUP")
+
+    def test_first_cleanup_fails(self):
+        err, marker, events = self.held(FAIL_TAG_DELETE="1")
+        self.assertIn("tag cleanup", err)
+        self.assertIn("abcdef123", marker)
+        self.assertEqual(events[-1][5:], ["DELETE", "gists/abcdef123"])
+        self.assertTrue((self.root / ".palomar/token").is_file())
+
+    def test_changed_tag_is_untouched(self):
+        _, _, events = self.held(MOVED="1")
+        self.assertEqual([e[6] for e in events if e[5] == "DELETE"], ["gists/abcdef123"])
+
+    def test_interrupt_during_cleanup(self):
+        _, _, events = self.held(CTRL_C="1")
+        self.assertEqual(events[-1][5:], ["DELETE", "gists/abcdef123"])
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ TOOLS = ("con-ron", "nanoda_bin")
 RETRYABLE = {"time limit", "allocation limit", "size limit", "fuel exhausted", "stack overflow"}
 RETRY_STACK_KB = 256 * 1024
 AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
-STACK = re.compile(r"^(?:thread '[^'\n]*' has overflowed its stack|fatal runtime error: stack overflow)$", re.M)
+STACK = re.compile(r"thread '[^'\n]*' has overflowed its stack|fatal runtime error: stack overflow(?:, aborting)?")
 # Several workers can panic. Require every report in stderr to match so
 # a quoted capacity message or a concurrent rejection cannot be hidden.
 INDEX_REPORT = (
@@ -44,6 +44,26 @@ HOISTED = re.compile(
     r"con-ron: ([1-9][0-9]*) declarations hoisted ahead of the pinned Nat operations "
     rf"they ground: ({NAT_DECL}(?:, {NAT_DECL})*)\n?"
 )
+
+
+def valid_hoist(stderr):
+    note = HOISTED.fullmatch(stderr)
+    return bool(note and note[1] == str(note[2].count(", ") + 1))
+
+
+def quiet_timeout(name, stdout, stderr):
+    """TimeoutExpired may return bytes even in text mode. Partial verdicts always stop."""
+    if (stdout or b"").strip():
+        return False
+    if not (stderr or b"").strip():
+        return True
+    if name != "con-ron":
+        return False
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("ascii", errors="replace")
+    # 45af676e prints a counted Nat scheduling note on stderr. Its driver
+    # does not produce stats reports. Never discard a free-form prefix.
+    return valid_hoist(stderr)
 
 
 def classify(name, code, stdout, stderr):
@@ -66,8 +86,7 @@ def classify(name, code, stdout, stderr):
     if code == 1:
         raise VerificationError(f"{name} rejected the export")
     if name == "con-ron" and code == 0:
-        note = HOISTED.fullmatch(stderr)
-        if note and note[1] == str(note[2].count(", ") + 1) and len(stdout.splitlines()) == 1:
+        if valid_hoist(stderr) and len(stdout.splitlines()) == 1:
             # The normal verified verdict is still required on stdout.
             stderr = ""
     # Declaration names can appear in diagnostics. Never choose between
@@ -109,7 +128,7 @@ def attempt(binary, args, timeout, *, retry=False):
                               text=True, errors="replace", env=env)
     except subprocess.TimeoutExpired as exc:
         # Do not let a deadline erase a reported rejection or mixed output.
-        if (exc.stdout or b"").strip() or (exc.stderr or b"").strip():
+        if not quiet_timeout(binary.name, exc.stdout, exc.stderr):
             raise VerificationError(f"{binary.name} timed out with partial diagnostics. Inspect the run.")
         reason = "time limit"
     else:

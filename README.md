@@ -73,7 +73,7 @@ For trusted development on macOS or Linux, `scripts/kernels-local.sh` builds Sol
 
 On Linux, `scripts/run-comparator.sh` runs sandboxed Lake Comparator. Its checker callback uses the same Solution export for each attempt, with limits of 600, 1200 and 300 seconds respectively. Comparator also runs Lean's kernel and checks statement agreement and axioms. Always check the final exit status.
 
-Both paths require con-ron acceptance. A recognized capacity limit permits one con-ron retry on the same export with a larger stack. Rejection, unknown output, unsupported features and an inconclusive retry stop the check. NanoDa follows con-ron. A known NanoDa capacity limit or recognized decline produces a warning. A rejection or unexpected failure stops verification.
+Both paths require con-ron acceptance. A recognized capacity limit permits one con-ron retry on the same export. The [pinned checker](https://github.com/leanprover/con-ron/blob/45af676e734c2abdf6d3178f86bdf945b701b963/crates/con-ron/src/driver.rs#L49-L60) starts with a 1 GiB stack reservation per worker. The bounded local retry uses 256 MiB per worker and a longer deadline. It may still fail on a deep term. Rejection, unknown output, unsupported features and an inconclusive retry stop the check. NanoDa follows con-ron. A known NanoDa capacity limit or recognized decline produces a warning. A rejection or unexpected failure stops verification.
 
 These development limits and diagnostics differ from [Palomar's protected replay](https://github.com/PalomarRegistry/PalomarSubmission/blob/e6254aed82dfc3bace3b4a7109c2c29a1cca56e8/README.md#L310-L365). The full mechanical preflight and Challenge render must both succeed on the exact commit. Check the workflow revision separately in older repositories.
 

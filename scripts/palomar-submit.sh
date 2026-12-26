@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -22,18 +23,64 @@ Hold = card["Hold"]
 root = Path.cwd()
 token_file = root / ".palomar" / "token"
 attempt_file = token_file.with_name("intake-pending")
+interrupted = False
+
+
+def stop_after_call(signum, frame):
+    # Finish recording an in-flight response and try each cleanup independently.
+    global interrupted
+    interrupted = True
+
+
+def checkpoint(marker, **fields):
+    marker.write(json.dumps(fields) + "\n")
+    marker.flush()
+    os.fsync(marker.fileno())
+    require(not interrupted, "Interrupted")
+
+
+def refusal(code, body, delay):
+    # Only emit fixed labels, counts and canonical identifiers. Never echo
+    # a free-form message, individual file diagnostic, header or token.
+    fields = [f"HTTP {code}", {400: "check submission inputs", 409: "check existing submission",
+             429: "rate limited", 503: "service unavailable"}.get(code, "intake stopped")]
+    try:
+        data = json.loads(body, object_pairs_hook=card["unique_keys"])
+    except (ValueError, Hold, RecursionError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if code in (429, 503) and re.fullmatch(rb"[0-9]{1,8}", delay):
+        fields.append(f"retry_after_seconds={int(delay)}")
+    if code == 400 and isinstance(data.get("problems"), list):
+        fields.append(f"problem_count={len(data['problems'])}")
+    if code == 409:
+        sid = data.get("existing_submission_id")
+        if (isinstance(sid, str) and re.fullmatch(r"[a-f0-9]{12,32}", sid)
+                and sid not in (data.get("access_token"), data.get("pending_secret"))):
+            fields.append(f"existing_submission_id={sid}")
+    consumed = data.get("proof_consumed")
+    if type(consumed) is bool or consumed == "unknown":
+        fields.append("proof_consumed=" + str(consumed).lower())
+    print(" | ".join(fields), file=sys.stderr)
 
 
 def request(endpoint, payload):
     # Nothing sensitive in argv, stderr, shell traces or redirected requests.
     result = subprocess.run(
-        ["curl", "-q", "--silent", "--fail", "--max-time", "90", "--write-out", "\n%{http_code}",
+        ["curl", "-q", "--silent", "--fail-with-body", "--max-time", "90",
+         "--max-filesize", "1048576", "--write-out", "\n%{http_code}\n%header{retry-after}",
          "-H", "Content-Type: application/json", "--data-binary", "@-",
          "https://submit.palomar-registry.org/api/" + endpoint],
-        input=json.dumps(payload).encode(), capture_output=True, check=True,
+        input=json.dumps(payload).encode(), capture_output=True,
     )
-    body, code = result.stdout.rsplit(b"\n", 1)
-    require(re.fullmatch(rb"2[0-9]{2}", code), "Unexpected intake status")
+    require(result.returncode in (0, 22), "Incomplete transport")
+    body, code, delay = result.stdout.rsplit(b"\n", 2)
+    require(re.fullmatch(rb"[1-5][0-9]{2}", code), "Unexpected intake status")
+    if not code.startswith(b"2"):
+        refusal(int(code), body, delay)
+        raise Hold("Intake refused")
+    require(result.returncode == 0, "Incomplete intake")
     return json.loads(body, object_pairs_hook=card["unique_keys"])
 
 
@@ -45,24 +92,31 @@ def github(method, path, payload=None):
                           timeout=90, capture_output=True, check=True).stdout
 
 
-def submit(payload):
+def submit(payload, marker):
     repo = payload["repository"]
     cleanup = []
     try:
         intake = request("submit", payload)
         challenge = intake["challenge"]
         pending = intake["pending_secret"]
-        require(isinstance(pending, str) and pending and re.fullmatch(r"[A-Za-z0-9_-]+", challenge),
+        require(isinstance(pending, str) and pending and re.fullmatch(r"[A-Za-z0-9_-]{1,256}", challenge),
                 "Invalid intake reply")
         tag = "tags/palomar-verify-" + challenge
-        github("POST", f"repos/{repo}/git/refs", {"ref": "refs/" + tag, "sha": payload["commit"]})
+        checkpoint(marker, possible_tag=tag)
+        created = json.loads(github("POST", f"repos/{repo}/git/refs",
+                                    {"ref": "refs/" + tag, "sha": payload["commit"]}),
+                             object_pairs_hook=card["unique_keys"])
+        require(created["ref"] == "refs/" + tag and created["object"]["sha"] == payload["commit"],
+                "Tag creation not confirmed")
         cleanup.append(("tag", f"repos/{repo}/git/refs/{tag}"))
+        checkpoint(marker, tag_created=True, possible_gist="palomar.txt")
         gist = json.loads(github("POST", "gists", {
             "public": False, "files": {"palomar.txt": {"content": challenge}},
-        }))
+        }), object_pairs_hook=card["unique_keys"])
         gid = gist["id"]
-        require(re.fullmatch("[a-f0-9]+", gid), "Invalid gist reply")
+        require(re.fullmatch("[a-f0-9]{1,64}", gid), "Invalid gist reply")
         cleanup.append(("gist", "gists/" + gid))
+        checkpoint(marker, gist_id=gid)
         require(gist.get("public") is False, "Expected a secret gist")
         result = request("verify", {"pending_secret": pending, "gist_id": gid})
         sid, token = result["submission_id"], result["access_token"]
@@ -72,11 +126,20 @@ def submit(payload):
         monitor["write_link"](token_file, json.dumps({"access_token": token, "submission_id": sid}) + "\n")
         print("Submission received. Keep the private receipt local. Use the read-only monitor.")
     finally:
+        incomplete = False
         for label, path in cleanup:
             try:
+                if label == "tag":
+                    current = json.loads(github("GET", f"repos/{repo}/git/ref/{tag}"),
+                                         object_pairs_hook=card["unique_keys"])
+                    require(current["ref"] == "refs/" + tag and current["object"]["sha"] == payload["commit"],
+                            "Ref changed during verification")
                 github("DELETE", path)
-            except (OSError, subprocess.SubprocessError):
-                print(f"Check temporary {label} cleanup manually. Do not resubmit.", file=sys.stderr)
+            except (Exception, KeyboardInterrupt):
+                # A missing, changed or ambiguously created ref is never ours to delete by guess.
+                incomplete = True
+                print(f"Check {label} cleanup using the private .palomar/intake-pending file.", file=sys.stderr)
+        require(not incomplete and not interrupted, "Reconcile before proceeding")
 
 
 def main():
@@ -113,14 +176,17 @@ def main():
     # Serialize attempts in this checkout. A lost reply leaves an explicit hold.
     token_file.parent.mkdir(mode=0o700, exist_ok=True)
     require(not token_file.parent.is_symlink(), "Check the private storage directory")
-    with attempt_file.open("x") as marker:
-        marker.write(args.commit + "\n")
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, stop_after_call)
     try:
-        require(not token_file.is_symlink() and not token_file.exists(), "Previous receipt")
-        submit(payload)
+        with attempt_file.open("x") as marker:
+            checkpoint(marker, repository=args.repository, commit=args.commit)
+            require(not token_file.is_symlink() and not token_file.exists(), "Previous receipt")
+            submit(payload, marker)
+        require(not interrupted, "Interrupted")
         attempt_file.unlink()
     except (Exception, KeyboardInterrupt):
-        sys.exit("Intake or storage incomplete. Reconcile the attempt, tag and gist before any retry. Do not resubmit.")
+        sys.exit("Check .palomar/intake-pending privately. Reconcile the receipt and any tag or gist. Do not resubmit.")
 
 
 try:

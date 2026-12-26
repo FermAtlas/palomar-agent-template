@@ -82,6 +82,13 @@ def targets(config, key):
     return items
 
 
+def method_summary(method):
+    label = text(method["method"])
+    models = method.get("models", []) if label == "manual" else method.get("models")
+    require(isinstance(models, list), "Check automation model list in committed metadata")
+    return {"method": label, "models": models}
+
+
 def prepare(repo, commit):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in (".", ".."), "Expected owner/repository")
@@ -149,7 +156,7 @@ def prepare(repo, commit):
             "identity_lookup": f"https://data.palomar-registry.org/registration-identities/{identity}.json",
             "registry_title": text(meta["project"]["name"]), "authors": names(meta["project"]["authors"]),
             "responsible_maintainers": names(meta["project"]["responsible_maintainers"]),
-            "methods": [{"method": m["method"], "models": m["models"]} for m in meta["automation"]["methods"]],
+            "methods": [method_summary(m) for m in meta["automation"]["methods"]],
             "scope": text(meta["status"]["scope"]), "divergences": meta["fidelity"]["divergences"],
             "compared_theorems": len(theorems), "compared_definitions": len(definitions),
             "same_model_audit": pin.get("same_model_audit", "check manually"),
