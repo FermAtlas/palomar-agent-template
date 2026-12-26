@@ -55,8 +55,8 @@ Most people point an agent at this repository and let it follow `AGENTS.md` and 
    ./scripts/check-statements.sh
    ./scripts/kernels-local.sh
    ```
-8. Push commit `A` to `main`, wait for green `CI`, and dispatch **Palomar Preflight** (`palomar-preflight.yml`) on exact commit `A`.
-9. Submit commit `A` at **https://submit.palomar-registry.org/** via browser sign-in (primary route). Monitor status with `python3 scripts/palomar-monitor.py --review`.
+8. Preview the exact committed facts with `python3 -IB scripts/submission_card.py <owner>/<repo> <40-char-commit-A>` from a trusted populated root checkout. Confirm scope, registration target and the owner's relationship. With separate permission, push `A` to `main`, wait for green `CI` and run **Palomar Preflight** on `A` with that explicit relationship. Require a mechanical pass and successful Challenge render.
+9. The owner decides whether to submit commit `A` at **https://submit.palomar-registry.org/** via browser sign-in (primary route). Monitor status with `python3 scripts/palomar-monitor.py --review`.
 10. After Palomar registers commit `A`, enable the repo in Zenodo and run:
     ```bash
     ./scripts/release.sh <owner>/<repo> v1.0.0 <40-char-commit-A> --palomar-id <PALOMAR-ID>
@@ -69,13 +69,19 @@ One debrief from an agent that has done the work finds problems that no review o
 
 ## Verification
 
-For trusted development on macOS or Linux, `scripts/kernels-local.sh` builds Solution and replays one export of the named declarations. Always run `./scripts/check-lemma.sh Solution` for the separate axiom check. Local replay can finish even when NanoDa gives no verdict. The limits in seconds are configurable with `--con-ron-timeout` (120), `--con-leche-timeout` (300) and `--nanoda-timeout` (300).
+For trusted development on macOS or Linux, `scripts/kernels-local.sh` builds Solution and replays one export of the named declarations. Always run `./scripts/check-lemma.sh Solution` for the separate axiom check. Local replay can finish even when NanoDa gives no verdict. The limits in seconds are configurable with `--con-ron-timeout` (120), `--con-ron-retry-timeout` (300) and `--nanoda-timeout` (300).
 
 On Linux, `scripts/run-comparator.sh` runs sandboxed Lake Comparator. Its checker callback uses the same Solution export for each attempt, with limits of 600, 1200 and 300 seconds respectively. Comparator also runs Lean's kernel and checks statement agreement and axioms. Always check the final exit status.
 
-Both paths use the pinned toolchain's con-ron and fall back to con-leche only for a recognised non-verdict. An independent verdict is required. A rejection blocks verification. NanoDa runs afterward, with warnings for known resource limits or a recognised decline. Ambiguous results and unexpected failures stop the check.
+Both paths require con-ron acceptance. A recognized capacity limit permits one con-ron retry on the same export with a larger stack. Rejection, unknown output, unsupported features and an inconclusive retry stop the check. NanoDa follows con-ron. A known NanoDa capacity limit or recognized decline produces a warning. A rejection or unexpected failure stops verification.
 
-These development limits and diagnostics differ from [Palomar's protected replay](https://github.com/PalomarRegistry/PalomarSubmission/blob/371b10270cd842146ac1d535cfa756092da526ff/README.md#L287-L331). The full mechanical preflight and Challenge render must both succeed on the exact commit. Check the workflow revision separately in older repositories.
+These development limits and diagnostics differ from [Palomar's protected replay](https://github.com/PalomarRegistry/PalomarSubmission/blob/e6254aed82dfc3bace3b4a7109c2c29a1cca56e8/README.md#L310-L365). The full mechanical preflight and Challenge render must both succeed on the exact commit. Check the workflow revision separately in older repositories.
+
+## Private registration preview
+
+The offline helper reads committed files at HEAD, checks the GitHub origin, statement and selection hashes, and shows separate Palomar, GitHub, Zenodo and ORCID fields. A preview establishes no verification result, registration, consent or DOI. Follow [Stages 4–6](docs/PROTOCOL.md) for the manual checks, owner decisions and other layouts. The owner always controls browser sign-in. Never paste a status link into chat.
+
+`--reference` restricts output to source coordinates, names, alignment row numbers and hashes for possible future reuse by a reader such as FermAtlas. Keep even this output private until explicitly cleared. There is no integration or upload.
 
 ## Keeping the guidance current
 

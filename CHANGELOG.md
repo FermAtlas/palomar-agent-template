@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Pin both preflights to PalomarSubmission `e6254aed82dfc3bace3b4a7109c2c29a1cca56e8`. Require explicit owner relationship and con-ron acceptance. Replace `--con-leche-timeout` with `--con-ron-retry-timeout`. Keep local resource limits and the Linux Comparator sandbox.
+- Add private, commit-bound submission previews and an optional source reference. The interactive fallback now requires relationship and target arguments. Browser submission stays owner-led.
+- Existing proofs, workflows and helpers stay pinned. Review migrations separately before using new instructions in older projects.
+
 ## 0.24.0 — 2026-12-16
 
 - Pin mechanical and render preflight to PalomarSubmission `371b10270cd842146ac1d535cfa756092da526ff`. Lean and Mathlib stay at 4.37.0.

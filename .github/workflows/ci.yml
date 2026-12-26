@@ -40,6 +40,10 @@ jobs:
         if: hashFiles('PalomarTemplate.lean') != ''
         run: python3 -IB test/kernel_replay_test.py
 
+      - name: Test local previews, dispatch inputs and offline fallback with stand-ins
+        if: hashFiles('PalomarTemplate.lean') != ''
+        run: python3 -IB test/submission_test.py
+
       - name: Test the completion check script (template repo only)
         if: hashFiles('PalomarTemplate.lean') != ''
         run: ./test/check_lemma_test.sh

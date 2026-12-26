@@ -12,10 +12,13 @@ on:
         required: true
         type: string
       authorization_relationship:
-        description: Truthful authorization relationship sentence for PalomarSubmission
-        required: false
-        default: "I am a responsible author or maintainer"
-        type: string
+        description: Owner's confirmed relationship to the underlying formalization (public)
+        required: true
+        type: choice
+        options:
+          - Choose a relationship
+          - I am a responsible author or maintainer
+          - I have approval from a responsible author or maintainer
 
 permissions:
   contents: read
@@ -42,19 +45,27 @@ jobs:
           INPUT_REQUEST_ID: ${{ inputs.request_id }}
           INPUT_AUTH_REL: ${{ inputs.authorization_relationship }}
         run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, sys
+          python3 -I - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
 
-          commit = os.environ["INPUT_COMMIT"].strip()
-          req_id = os.environ["INPUT_REQUEST_ID"].strip()
-          auth_rel = os.environ["INPUT_AUTH_REL"].strip()
+          commit = os.environ["INPUT_COMMIT"]
+          req_id = os.environ["INPUT_REQUEST_ID"]
+          auth_rel = os.environ["INPUT_AUTH_REL"]
 
           if not re.fullmatch(r"[0-9a-f]{40}", commit):
-              raise SystemExit(f"error: commit must be 40 lowercase hex chars, got {commit!r}")
+              raise SystemExit("error: commit must be 40 lowercase hex chars")
           if not re.fullmatch(r"[0-9a-f]{12}", req_id):
-              raise SystemExit(f"error: request_id must be 12 lowercase hex chars, got {req_id!r}")
+              raise SystemExit("error: request_id must be 12 lowercase hex chars")
+          if auth_rel not in ("I am a responsible author or maintainer",
+                              "I have approval from a responsible author or maintainer"):
+              raise SystemExit("error: select the relationship confirmed by the owner")
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != commit:
+              raise SystemExit("error: checkout does not match the requested commit")
 
-          digest = hashlib.sha256(pathlib.Path("Challenge.lean").read_bytes()).hexdigest()
+          challenge = pathlib.Path("Challenge.lean")
+          if challenge.is_symlink() or not challenge.is_file():
+              raise SystemExit("error: expected a regular root Challenge.lean")
+          digest = hashlib.sha256(challenge.read_bytes()).hexdigest()
           options = json.dumps({
               "comparator_config_path": "comparator.json",
               "authorization_relationship": auth_rel,
@@ -76,11 +87,11 @@ jobs:
     name: Palomar mechanical preflight (submission.yml)
     needs: prepare-preflight
     # Keep `uses:` SHA and `pipeline_commit:` identical via scripts/bump-palomar-submission.sh
-    uses: PalomarRegistry/PalomarSubmission/.github/workflows/submission.yml@371b10270cd842146ac1d535cfa756092da526ff
+    uses: PalomarRegistry/PalomarSubmission/.github/workflows/submission.yml@e6254aed82dfc3bace3b4a7109c2c29a1cca56e8
     with:
       repository: ${{ github.repository }}
       commit: ${{ inputs.commit }}
-      pipeline_commit: 371b10270cd842146ac1d535cfa756092da526ff
+      pipeline_commit: e6254aed82dfc3bace3b4a7109c2c29a1cca56e8
       request_id: ${{ inputs.request_id }}
       mode: full
       execution_profile: palomar-standard-v1
@@ -90,11 +101,11 @@ jobs:
     name: Palomar Challenge render preflight (render-challenge.yml)
     needs: prepare-preflight
     # Keep `uses:` SHA and `pipeline_commit:` identical via scripts/bump-palomar-submission.sh
-    uses: PalomarRegistry/PalomarSubmission/.github/workflows/render-challenge.yml@371b10270cd842146ac1d535cfa756092da526ff
+    uses: PalomarRegistry/PalomarSubmission/.github/workflows/render-challenge.yml@e6254aed82dfc3bace3b4a7109c2c29a1cca56e8
     with:
       repository: ${{ github.repository }}
       commit: ${{ inputs.commit }}
-      pipeline_commit: 371b10270cd842146ac1d535cfa756092da526ff
+      pipeline_commit: e6254aed82dfc3bace3b4a7109c2c29a1cca56e8
       challenge_sha256: ${{ needs.prepare-preflight.outputs.challenge_sha256 }}
       request_id: ${{ needs.prepare-preflight.outputs.render_request_id }}
       execution_profile: palomar-standard-v1

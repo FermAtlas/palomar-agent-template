@@ -21,7 +21,10 @@ class VerificationError(Exception):
     pass
 
 
-TOOLS = ("con-ron", "con-leche", "nanoda_bin")
+TOOLS = ("con-ron", "nanoda_bin")
+# Local development bounds. Palomar sets its own per-job budgets.
+RETRYABLE = {"time limit", "allocation limit", "size limit", "fuel exhausted", "stack overflow"}
+RETRY_STACK_KB = 256 * 1024
 AXIOMS = {"propext", "Quot.sound", "Classical.choice"}
 STACK = re.compile(r"^(?:thread '[^'\n]*' has overflowed its stack|fatal runtime error: stack overflow)$", re.M)
 # Several workers can panic. Require every report in stderr to match so
@@ -48,7 +51,7 @@ def classify(name, code, stdout, stderr):
     if name == "nanoda_bin":
         if code == 0:
             return None
-        if code == 2 and re.search(r"^Declined: ", stderr, re.M):
+        if code == 2 and re.fullmatch(r"Declined: [^\r\n]+\n?", stderr) and not stdout.strip():
             return "unsupported input"
         if code == 101 and INDEX_CAPACITY.fullmatch(stderr.strip()):
             return "size limit"
@@ -58,6 +61,8 @@ def classify(name, code, stdout, stderr):
                 return "stack or allocation limit"
         raise VerificationError(f"NanoDa rejection or unexpected failure (exit {code})")
 
+    if name != "con-ron":
+        raise VerificationError("unexpected checker")
     if code == 1:
         raise VerificationError(f"{name} rejected the export")
     if name == "con-ron" and code == 0:
@@ -67,33 +72,45 @@ def classify(name, code, stdout, stderr):
             stderr = ""
     # Declaration names can appear in diagnostics. Never choose between
     # conflicting verdicts or promote a nonzero exit to acceptance.
-    lines = [s[len(name) + 2:] for s in (stdout + "\n" + stderr).splitlines()
-             if s.startswith(name + ": ") and not s.startswith(name + ": stats: ")]
-    if len(lines) == 1:
-        line = lines[0]
+    lines = [s for s in (stdout + "\n" + stderr).splitlines()
+             if s.strip() and not s.startswith(name + ": stats: ")]
+    if code == -6 and lines and not stdout.strip():
+        if all(STACK.fullmatch(s) for s in lines):
+            return "stack overflow"
+        if all(ALLOCATION.fullmatch(s) for s in lines):
+            return "allocation limit"
+    if len(lines) == 1 and lines[0].startswith("con-ron: "):
+        line = lines[0][len("con-ron: "):]
         if code == 0 and re.fullmatch(
             r"accepted [1-9][0-9]* declarations \(--verified\)(?: t=[0-9]+(?:\.[0-9]+)?s)?", line
         ):
             return None
         if code == 2 and line.startswith(("declined: ", "not implemented yet: ")):
-            return "declined"
+            return "size limit" if "does not fit a 64-bit word" in line else "unsupported feature"
         if code == 3 and line.startswith("error: fuel exhausted: "):
             return "fuel exhausted"
-    if not lines and code == -6 and STACK.search(stderr):
-        return "stack overflow"
     raise VerificationError(f"{name} unexpected or ambiguous result (exit {code})")
 
 
-def attempt(binary, args, timeout):
+def attempt(binary, args, timeout, *, retry=False):
     start = time.monotonic()
     print(f"==> {binary.name} (limit {timeout}s)", flush=True)
     # Keep Rust backtrace frames out of NanoDa diagnostics. Never discard
     # arbitrary trailing text when deciding whether a panic is advisory.
-    env = dict(os.environ, RUST_BACKTRACE="0") if binary.name == "nanoda_bin" else None
+    env = os.environ.copy()
+    if binary.name == "nanoda_bin":
+        env["RUST_BACKTRACE"] = "0"
+    else:
+        env.pop("LEAN_STACK_SIZE_KB", None)
+        if retry:
+            env["LEAN_STACK_SIZE_KB"] = str(RETRY_STACK_KB)
     try:
         proc = subprocess.run([str(binary), *args], capture_output=True, timeout=timeout,
                               text=True, errors="replace", env=env)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # Do not let a deadline erase a reported rejection or mixed output.
+        if (exc.stdout or b"").strip() or (exc.stderr or b"").strip():
+            raise VerificationError(f"{binary.name} timed out with partial diagnostics. Inspect the run.")
         reason = "time limit"
     else:
         try:
@@ -118,12 +135,14 @@ def replay(bindir, export, axioms, limits):
     require_tools(bindir)
     if not export.is_file() or not export.stat().st_size:
         raise VerificationError("missing or empty export")
-    ron, leche, nano = limits
+    ron, retry, nano = limits
     args = ["--jobs=2", "--verified", str(export)]
-    if attempt(bindir / "con-ron", args, ron):
-        print("WARN: con-ron inconclusive, trying con-leche on the same export", flush=True)
-        if attempt(bindir / "con-leche", args, leche):
-            raise VerificationError("neither independent checker could decide")
+    reason = attempt(bindir / "con-ron", args, ron)
+    if reason in RETRYABLE:
+        print(f"Retrying con-ron once on the same export (stack {RETRY_STACK_KB} KiB)", flush=True)
+        reason = attempt(bindir / "con-ron", args, retry, retry=True)
+    if reason is not None:
+        raise VerificationError(f"con-ron inconclusive ({reason}). Stop and inspect the evidence.")
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "nanoda.json"
         cfg.write_text(json.dumps(dict(
@@ -133,7 +152,7 @@ def replay(bindir, export, axioms, limits):
         )), encoding="utf-8")
         if attempt(bindir / "nanoda_bin", [str(cfg)], nano):
             print("WARN: NanoDa gave no verdict (advisory)", flush=True)
-    print("PASS: independent replay complete", flush=True)
+    print("PASS: development replay only. Check the enclosing command's final status.", flush=True)
 
 
 def positive(value):
@@ -148,7 +167,7 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     local = modes.add_parser("local")
     local.add_argument("--con-ron-timeout", type=positive, default=120)
-    local.add_argument("--con-leche-timeout", type=positive, default=300)
+    local.add_argument("--con-ron-retry-timeout", type=positive, default=300)
     local.add_argument("--nanoda-timeout", type=positive, default=300)
     comparator = modes.add_parser("comparator")
     comparator.add_argument("--skip-cache", action="store_true")
@@ -193,7 +212,7 @@ def main():
             with export.open("wb") as out:
                 subprocess.run(["lake", "env", str(bindir / "leanexport"), module, "--",
                                 *names, *holes], stdout=out, check=True)
-            replay(bindir, export, axioms, (options.con_ron_timeout, options.con_leche_timeout,
+            replay(bindir, export, axioms, (options.con_ron_timeout, options.con_ron_retry_timeout,
                                             options.nanoda_timeout))
 
 

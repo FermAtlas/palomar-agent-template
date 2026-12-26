@@ -44,9 +44,9 @@ How the checker is written can change the time by orders of magnitude. Measure o
 ## 5. Memory and independent replay
 
 - **Lean:** memory grows with the number of checks inside one theorem. Split a large check across several theorems, and chain heavy modules so Lake builds them one at a time.
-- **Independent replay:** measure the combined export. Use con-ron with two workers. Pass `--verified --jobs=2`. If it cannot decide, allow time for con-leche from the same release on the same bytes. Rejection is final. Two inconclusive attempts leave the proof unverified.
+- **Independent replay:** measure the combined export with con-ron. Pass `--verified --jobs=2`. Budget one retry on the same export for a recognized capacity limit only. Rejection is final. An unsupported feature, ambiguous output or an inconclusive retry stops verification. No other checker substitutes.
 - **NanoDa:** memory can grow across theorems. A recognised capacity failure is advisory. A rejection blocks verification. Reduce total work with a proved symmetry reduction, a smaller certificate or a lemma shared by many cases.
-- Measure elapsed time and peak memory for each attempt and say what fraction of the proof was tested. A short development timeout can trigger a fallback that does not occur on a hosted runner. Confirm feasibility against the pinned preflight and the repository's CI budget (`docs/PROTOCOL.md`, Stage 2).
+- Measure elapsed time and peak memory for each attempt and say what fraction of the proof was tested. A short development timeout can trigger a retry that does not occur on a hosted runner. Confirm feasibility against the pinned preflight and the repository's CI budget (`docs/PROTOCOL.md`, Stage 2).
 
 ## 6. Generators
 

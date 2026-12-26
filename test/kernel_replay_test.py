@@ -57,16 +57,25 @@ class Decisions(unittest.TestCase):
                 self.assertEqual(cfg["export_file_path"], str(self.export))
                 self.assertTrue(cfg["unpermitted_axiom_hard_error"])
             else:
-                self.assertIsNone(kwargs.get("env"))
+                if self.calls.count(name) == 1:
+                    self.assertNotIn("LEAN_STACK_SIZE_KB", kwargs["env"])
+                    self.assertEqual(kwargs["timeout"], 5)
+                else:
+                    self.assertEqual(kwargs["env"]["LEAN_STACK_SIZE_KB"], str(kernel.RETRY_STACK_KB))
+                    self.assertEqual(kwargs["timeout"], 10)
                 self.assertEqual(argv[1:], ["--jobs=2", "--verified", str(self.export)])
             result = outcomes.get(name, (0, f"{name}: accepted 66 declarations (--verified)"))
+            if isinstance(result, list):
+                result = result.pop(0)
             if result == "timeout":
                 raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            if result == "mixed timeout":
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=b"con-ron: invalid: x")
             return subprocess.CompletedProcess(argv, result[0], "", result[1])
 
         log = io.StringIO()
         with patch.object(subprocess, "run", run), redirect_stdout(log), redirect_stderr(log):
-            args = self.bin, self.export, [], (5, 5, 5)
+            args = self.bin, self.export, [], (5, 10, 5)
             if fail:
                 with self.assertRaises(kernel.VerificationError):
                     kernel.replay(*args)
@@ -76,23 +85,37 @@ class Decisions(unittest.TestCase):
         self.assertEqual("PASS:" in log.getvalue(), not fail)
         return log.getvalue()
 
-    def test_accept_skips_fallback(self):
+    def test_accept_skips_retry(self):
         self.simulate({}, ["con-ron", "nanoda_bin"])
 
     def test_rejection_final(self):
         self.simulate({"con-ron": (1, "con-ron: declined: text")}, ["con-ron"], True)
 
-    def test_timeout_hands_over(self):
-        self.simulate({"con-ron": "timeout"}, list(kernel.TOOLS))
+    def test_capacity_retries_same_export_once(self):
+        accepted = (0, "con-ron: accepted 7 declarations (--verified)")
+        for first in ["timeout", (-6, "memory allocation of 10 bytes failed"),
+                      (-6, "fatal runtime error: stack overflow"),
+                      (2, "con-ron: declined: term does not fit a 64-bit word"),
+                      (3, "con-ron: error: fuel exhausted: x")]:
+            self.calls.clear()
+            with self.subTest(first=first), patch.dict(os.environ, LEAN_STACK_SIZE_KB="55"):
+                self.simulate({"con-ron": [first, accepted]}, ["con-ron", "con-ron", "nanoda_bin"])
+                self.assertEqual(os.environ["LEAN_STACK_SIZE_KB"], "55")
 
-    def test_fallback_rejects(self):
-        self.simulate({"con-ron": (2, "con-ron: declined: large"),
-                       "con-leche": (1, "con-leche: invalid: bad")},
-                      ["con-ron", "con-leche"], True)
+    def test_retry_does_not_hide_failures(self):
+        for last in ["timeout", (1, "con-ron: invalid: bad"), (2, "con-ron: declined: x"),
+                     (3, "con-ron: error: fuel exhausted: x"), (0, "")]:
+            self.calls.clear()
+            with self.subTest(last=last):
+                self.simulate({"con-ron": ["timeout", last]}, ["con-ron", "con-ron"], True)
 
-    def test_inconclusive(self):
-        self.simulate({"con-ron": (3, "con-ron: error: fuel exhausted: x"),
-                       "con-leche": "timeout"}, ["con-ron", "con-leche"], True)
+    def test_unknown_and_unsupported_stop(self):
+        for result in ["mixed timeout", (2, "con-ron: declined: feature"),
+                       (0, "con-ron: accepted 2 declarations (--verified)\nother failure"),
+                       (-6, "fatal runtime error: stack overflow\ntype mismatch"), (-9, "")]:
+            self.calls.clear()
+            with self.subTest(result=result):
+                self.simulate({"con-ron": result}, ["con-ron"], True)
 
     def test_nanoda_capacity(self):
         with patch.dict(os.environ, RUST_BACKTRACE="full"):
@@ -136,8 +159,9 @@ class Decisions(unittest.TestCase):
     def test_nanoda_decline_requires_matching_diagnostic(self):
         log = self.simulate({"nanoda_bin": (2, "Declined: unsupported input")}, ["con-ron", "nanoda_bin"])
         self.assertIn("WARN: NanoDa", log)
-        with self.assertRaises(kernel.VerificationError):
-            kernel.classify("nanoda_bin", 2, "", "type mismatch")
+        for error in ["type mismatch", "Declined: unavailable\ntype mismatch"]:
+            with self.assertRaises(kernel.VerificationError):
+                kernel.classify("nanoda_bin", 2, "", error)
 
     def test_stack_and_allocation_limits(self):
         stack = "thread 'main' has overflowed its stack\nfatal runtime error: stack overflow"
@@ -147,14 +171,10 @@ class Decisions(unittest.TestCase):
                 self.assertIn("stack", kernel.classify(name, -6, "", stack))
                 with self.assertRaises(kernel.VerificationError):
                     kernel.classify(name, -6, "", "unexpected abort")
-                if name == "nanoda_bin":
-                    self.assertIn("allocation", kernel.classify(name, -6, "", allocation))
-                else:
-                    with self.assertRaises(kernel.VerificationError):
-                        kernel.classify(name, -6, "", allocation)
+                self.assertIn("allocation", kernel.classify(name, -6, "", allocation))
 
-    def test_not_implemented_hands_over(self):
-        self.simulate({"con-ron": (2, "con-ron: not implemented yet: feature")}, list(kernel.TOOLS))
+    def test_not_implemented_stops(self):
+        self.simulate({"con-ron": (2, "con-ron: not implemented yet: feature")}, ["con-ron"], True)
 
     def test_diagnostic_is_quoted_on_one_line(self):
         text = "invalid\n::warning::bad\r\n##[error]bad\x1b"
@@ -211,8 +231,10 @@ class Decisions(unittest.TestCase):
                            (137, ""), (124, ""), (2, "bad"), (3, "internal error")]:
             with self.subTest(code=code, text=text), self.assertRaises(kernel.VerificationError):
                 kernel.classify("con-ron", code, "", text)
-        self.assertIsNone(kernel.classify("con-leche", 0, "con-leche: stats: check pool",
-                                         "con-leche: accepted 10 declarations (--verified) t=0.1s"))
+        self.assertIsNone(kernel.classify("con-ron", 0, "con-ron: stats: check pool",
+                                         "con-ron: accepted 10 declarations (--verified) t=0.1s"))
+        with self.assertRaises(kernel.VerificationError):
+            kernel.classify("con-leche", 0, "", "con-leche: accepted 10 declarations (--verified)")
 
     def test_nanoda_timeout(self):
         log = self.simulate({"nanoda_bin": "timeout"}, ["con-ron", "nanoda_bin"])
@@ -225,7 +247,7 @@ class Decisions(unittest.TestCase):
                     kernel.classify(name, code, "", "")
 
     def test_missing_checker(self):
-        (self.bin / "con-leche").unlink()
+        (self.bin / "con-ron").unlink()
         self.simulate({}, [], True)
 
     def test_missing_local_exporter_stops_before_build(self):
@@ -248,7 +270,7 @@ class Decisions(unittest.TestCase):
                 lookup.assert_not_called()
 
     def test_nonpositive_timeouts(self):
-        for name in ("con-ron", "con-leche", "nanoda"):
+        for name in ("con-ron", "con-ron-retry", "nanoda"):
             for value in ("0", "-1"):
                 argv = ["test", "local", f"--{name}-timeout", value]
                 with self.subTest(argv=argv), patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()) as err:
@@ -285,7 +307,7 @@ class Decisions(unittest.TestCase):
     def test_claims(self):
         for claim in ("con-leche accepted", "Checked by con-leche", "All four kernels passed"):
             self.assertTrue(claims.sentence_has_claim(claim))
-        self.assertFalse(claims.sentence_has_claim("Use con-leche when con-ron cannot decide."))
+        self.assertFalse(claims.sentence_has_claim("Use con-ron for replay."))
 
 
 if __name__ == "__main__":
