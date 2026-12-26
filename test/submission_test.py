@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import unittest
 
@@ -19,20 +20,43 @@ REL = {"maintainer": "I am a responsible author or maintainer",
        "approved": "I have approval from a responsible author or maintainer"}
 THEOREMS = ["Example.result" + str(n) for n in range(6)]
 PRIVATE = "synthetic-private-only"
+SID = "1234abcdef56"
 
 # The child's PATH contains no real curl or gh. Unexpected calls are errors.
 FAKE = r'''#!/usr/bin/env python3
-import json, os, signal, sys
+import json, os, signal, sys, time
 from pathlib import Path
 cmd = Path(sys.argv[0]).name
 args = sys.argv[1:]
 assert "private-only" not in str(args)
 with open("calls", "a") as f:
     f.write(json.dumps([cmd, *args]) + "\n")
+marker = Path(".palomar/intake-pending").read_text()
+assert "private-only" not in marker
+
+def interrupt(phase):
+    if os.environ.get("INTERRUPT") == phase:
+        # Only the isolated test process group, never the invoking terminal's group.
+        parent = os.getppid()
+        if parent <= 1 or os.getpgid(parent) != parent:
+            sys.exit(97)
+        if os.getsid(0) != os.getpid():
+            sys.exit(98)
+        os.killpg(parent, getattr(signal, os.environ.get("GROUP_SIGNAL", "SIGINT")))
+        time.sleep(.04)
+        Path("survived").write_text(phase)
+
+def gist_reply(changed=False):
+    return dict(id="abcdef123", public=False,
+                files={"palomar.txt":{"content":"other" if changed else "fixture123"}})
+
 if cmd == "curl":
     assert args[:1] == ["-q"] and "@-" in args and "-L" not in args
     assert "--fail-with-body" in args and args[args.index("--write-out")+1] == "\n%{http_code}\n%header{retry-after}"
     body = json.load(sys.stdin)
+    phase = args[-1].split("/")[-1]
+    assert phase + "_started" in marker
+    interrupt(phase)
     if os.environ.get("REJECT") and args[-1].endswith("/" + os.environ.get("AT", "submit")):
         print(os.environ["BODY"])
         print(os.environ["REJECT"])
@@ -40,45 +64,53 @@ if cmd == "curl":
         sys.exit(22)
     if args[-1] == "https://submit.palomar-registry.org/api/submit":
         Path("sent").write_text(json.dumps(body))
-        print('{"pending_secret":"synthetic-private-only","challenge":"fixture123"}')
+        if os.environ.get("LOST_SUBMIT"):
+            sys.exit(28)
+        print('{"pending_secret":"pending-private-only","challenge":"fixture123"}')
     else:
         assert args[-1] == "https://submit.palomar-registry.org/api/verify"
-        assert body == {"gist_id":"abcdef123","pending_secret":"synthetic-private-only"}
+        assert body == {"gist_id":"abcdef123","pending_secret":"pending-private-only"}
         if os.environ.get("FAIL_VERIFY"):
             print("synthetic-private-only", file=sys.stderr)
             sys.exit(22)
-        print('{"access_token":"synthetic-private-only","submission_id":"fixture"}')
+        if os.environ.get("BLOCK_RECEIPT"):
+            Path(".palomar/token").write_text("other receipt")
+        print(os.environ.get("REPLY", '{"access_token":"synthetic-private-only","submission_id":"1234abcdef56"}'))
     print("200")
 elif cmd == "gh":
     assert args[:4] == ["api","--hostname","github.com","-X"]
     ref = "refs/tags/palomar-verify-fixture123"
     sha = json.loads(Path("sent").read_text())["commit"]
-    marker = Path(".palomar/intake-pending").read_text()
-    assert "private-only" not in marker
     if args[4] == "POST":
         data = json.load(sys.stdin)
         if args[5] == "gists":
             assert data == {"public":False,"files":{"palomar.txt":{"content":"fixture123"}}}
             assert "possible_gist" in marker
+            interrupt("gist")
             if os.environ.get("SIGNAL"):
                 os.kill(os.getppid(), getattr(signal, os.environ["SIGNAL"]))
             if os.environ.get("LOST_GIST"):
                 sys.exit(1)
-            print('{"id":"abcdef123","public":false}')
+            print(json.dumps(gist_reply(bool(os.environ.get("BAD_GIST")))))
         else:
             assert args[5] == "repos/Example/fixture/git/refs"
             assert data["ref"] == "refs/tags/palomar-verify-fixture123"
             assert data["sha"] == json.loads(Path("sent").read_text())["commit"]
             assert "tags/palomar-verify-fixture123" in marker
+            interrupt("tag")
             if os.environ.get("LOST_TAG"):
                 sys.exit(1)
             print(json.dumps(dict(ref=ref,object=dict(sha=sha))))
     elif args[4] == "GET":
+        if args[5] == "gists/abcdef123":
+            print(json.dumps(gist_reply(bool(os.environ.get("EDITED_GIST")))))
+            sys.exit(0)
         assert args[5] == "repos/Example/fixture/git/ref/tags/palomar-verify-fixture123"
         print(json.dumps(dict(ref=ref,object=dict(sha="0"*40 if os.environ.get("MOVED") else sha))))
     else:
         assert args[4] == "DELETE" and args[5] in (
             "repos/Example/fixture/git/refs/tags/palomar-verify-fixture123","gists/abcdef123")
+        interrupt("tag_cleanup" if args[5].startswith("repos/") else "gist_cleanup")
         if args[5].startswith("repos/"):
             if os.environ.get("FAIL_TAG_DELETE"):
                 sys.exit(1)
@@ -228,18 +260,26 @@ class Submission(unittest.TestCase):
                 self.assertEqual(out.read_text(), "")
 
     def fallback(self, args, *, answer=None, fail=False):
-        env = dict(self.env, FAIL_VERIFY="yes" if fail else "")
+        env = self.env.copy()
+        if fail:
+            env["FAIL_VERIFY"] = "yes"
         master, tty = pty.openpty()
         try:
+            # Keep a distinct group without making the helper a controlling
+            # terminal's session leader. Do not leave echoed input to drain.
+            mode = termios.tcgetattr(tty)
+            mode[3] &= ~termios.ECHO
+            termios.tcsetattr(tty, termios.TCSANOW, mode)
+            group = dict(process_group=0) if sys.version_info >= (3, 11) else dict(preexec_fn=os.setpgrp)
             if answer is not None:
                 os.write(master, (answer + "\n").encode())
             p = subprocess.run(["/bin/bash", "scripts/palomar-submit.sh", *args], cwd=self.root, env=env,
                                stdin=tty if answer is not None else subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, timeout=15, **group)
         finally:
             os.close(master)
             os.close(tty)
-        self.assertNotIn(PRIVATE, p.stdout + p.stderr)
+        self.assertNotIn("private-only", p.stdout + p.stderr)
         return p
 
     def test_explicit_choices_only(self):
@@ -250,19 +290,27 @@ class Submission(unittest.TestCase):
                                (["Other/repo", *args[1:]], "approved"),
                                ([REPO, "0"*40, *args[2:]], "approved")]:
             self.assertNotEqual(self.fallback(values, answer=answer).returncode, 0)
-        self.assertEqual(self.fallback(args, answer="maintainer").returncode, 0)
+        for target, answer in [("new", "maintainer new"), ("new", "approved"),
+                               ("new", ""), ("new", "approved " + ENTRY),
+                               (ENTRY, "approved new"), (ENTRY, "approved " + ENTRY[:-1] + "7")]:
+            with self.subTest(target=target, answer=answer):
+                p = self.fallback([*args[:3], target], answer=answer)
+                self.assertEqual(p.returncode, 0)
+                self.assertIn("Cancelled before intake", p.stdout)
+                self.assertFalse((self.root / ".palomar").exists())
         self.assertFalse((self.root / "calls").exists())
 
     def test_existing_storage_is_protected(self):
         folder = self.root / ".palomar"
         folder.mkdir()
         (folder / "token").write_text(PRIVATE)
-        p = self.fallback([REPO, self.sha, "maintainer", "new"], answer="maintainer")
+        p = self.fallback([REPO, self.sha, "maintainer", "new"], answer="maintainer new")
         self.assertNotEqual(p.returncode, 0)
         self.assertFalse((self.root / "calls").exists())
 
     def check_delivery(self, rel, target, fail=False):
-        p = self.fallback([REPO, self.sha, rel, target], answer=rel, fail=fail)
+        answer = f"{rel} {target}"
+        p = self.fallback([REPO, self.sha, rel, target], answer=answer, fail=fail)
         self.assertEqual(p.returncode == 0, not fail, p.stderr)
         self.assertIn(REL[rel], p.stdout)
         sent = json.loads((self.root / "sent").read_text())
@@ -274,19 +322,19 @@ class Submission(unittest.TestCase):
         calls = (self.root / "calls").read_text()
         events = [json.loads(line) for line in calls.splitlines()]
         self.assertEqual([event[-1].split("/")[-1] if event[0] == "curl" else event[5]
-                          for event in events], ["submit", "POST", "POST", "verify", "GET", "DELETE", "DELETE"])
+                          for event in events], ["submit", "POST", "POST", "verify", "GET", "DELETE", "GET", "DELETE"])
         self.assertNotIn(PRIVATE, calls)
         receipt = self.root / ".palomar/token"
         if fail:
             self.assertFalse(receipt.exists())
             self.assertIn("Reconcile", p.stderr)
             self.assertTrue(receipt.with_name("intake-pending").is_file())
-            self.assertNotEqual(self.fallback([REPO, self.sha, rel, target], answer=rel).returncode, 0)
+            self.assertNotEqual(self.fallback([REPO, self.sha, rel, target], answer=answer).returncode, 0)
             self.assertEqual((self.root / "calls").read_text(), calls)
         else:
             self.assertFalse(receipt.with_name("intake-pending").exists())
             self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(json.loads(receipt.read_text())["access_token"], PRIVATE)
+            self.assertEqual(json.loads(receipt.read_text()), dict(access_token=PRIVATE, submission_id=SID))
 
     def test_maintainer_new(self):
         self.check_delivery("maintainer", "new")
@@ -297,18 +345,26 @@ class Submission(unittest.TestCase):
     def test_ambiguous_delivery_no_retry(self):
         self.check_delivery("approved", "new", fail=True)
 
-    def held(self, **settings):
+    def held(self, rel="maintainer", target="new", **settings):
         self.env.update(settings)
-        args = [REPO, self.sha, "maintainer", "new"]
-        p = self.fallback(args, answer="maintainer")
+        args = [REPO, self.sha, rel, target]
+        answer = f"{rel} {target}"
+        p = self.fallback(args, answer=answer)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Do not resubmit", p.stderr)
         marker = self.root / ".palomar/intake-pending"
         self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn(PRIVATE, marker.read_text())
+        self.assertIn("Find my submissions", p.stderr)
+        self.assertNotIn("private-only", marker.read_text())
+        self.assertNotIn("access_token", marker.read_text())
+        self.assertNotIn("pending_secret", marker.read_text())
+        self.assertEqual(json.loads(marker.read_text().splitlines()[0]), dict(
+            phase="submit_started", repository=REPO, commit=self.sha, target=target,
+            relationship=rel, comparator_config_path="comparator.json"))
         calls = self.root / "calls"
         before = calls.read_bytes()
-        self.assertNotEqual(self.fallback(args, answer="maintainer").returncode, 0)
+        self.assertNotIn(b"private-only", before)
+        self.assertNotEqual(self.fallback(args, answer=answer).returncode, 0)
         self.assertEqual(calls.read_bytes(), before)
         events = [json.loads(line) for line in before.splitlines()]
         return p.stderr, marker.read_text(), events
@@ -320,7 +376,7 @@ class Submission(unittest.TestCase):
                                    AT="verify" if status == 409 else "submit")
         self.assertIn(f"HTTP {status}", err)
         self.assertFalse((self.root / ".palomar/token").exists())
-        self.assertEqual(len(events), 7 if status == 409 else 1)
+        self.assertEqual(len(events), 8 if status == 409 else 1)
         return err
 
     def test_bad_input(self):
@@ -330,6 +386,8 @@ class Submission(unittest.TestCase):
         err = self.refusal(409, existing_submission_id="1234abcdef56", proof_consumed=True)
         self.assertIn("existing_submission_id=1234abcdef56", err)
         self.assertIn("proof_consumed=true", err)
+        self.assertIn('"existing_submission_id": "' + SID + '"',
+                      (self.root / ".palomar/intake-pending").read_text())
 
     def test_rate_limit(self):
         self.assertIn("retry_after_seconds=123", self.refusal(429))
@@ -355,10 +413,110 @@ class Submission(unittest.TestCase):
         self.assertIn("palomar-verify-fixture123", marker)
         self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE"])
 
+    def test_lost_submit_response(self):
+        _, marker, events = self.held(LOST_SUBMIT="yes")
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("tag_started", marker)
+
+    def test_lost_verify_response(self):
+        _, marker, events = self.held("approved", ENTRY, FAIL_VERIFY="yes")
+        self.assertIn("verify_started", marker)
+        self.assertNotIn("verify_replied", marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+        self.assertEqual([e[5] for e in events[4:]], ["GET", "DELETE", "GET", "DELETE"])
+
+    def test_bad_token_retains_id(self):
+        _, marker, _ = self.held(REPLY=json.dumps(dict(submission_id=SID, access_token="bad")))
+        self.assertIn("verify_replied", marker)
+        self.assertIn(SID, marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_missing_token_retains_id(self):
+        _, marker, _ = self.held(REPLY=json.dumps(dict(submission_id=SID)))
+        self.assertIn(SID, marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_ambiguous_reply_never_selects_id(self):
+        _, marker, _ = self.held(REPLY='{"submission_id":"1234abcdef56","submission_id":"abcd1234abcd"}')
+        self.assertNotIn("submission_id", marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_secret_in_id_slot_never_retained(self):
+        value = "a" * 32
+        err, marker, _ = self.held(REPLY=json.dumps(dict(submission_id=value, access_token=value)))
+        self.assertNotIn(value, err + marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_invalid_id_never_retained(self):
+        _, marker, _ = self.held(REPLY=json.dumps(dict(submission_id="bad\nid", access_token=PRIVATE)))
+        self.assertNotIn("submission_id", marker)
+        self.assertFalse((self.root / ".palomar/token").exists())
+
+    def test_receipt_install_failure_preserves_id_and_other_file(self):
+        _, marker, events = self.held(BLOCK_RECEIPT="yes")
+        self.assertIn("verify_replied", marker)
+        self.assertIn(SID, marker)
+        self.assertNotIn("receipt_saved", marker)
+        self.assertEqual((self.root / ".palomar/token").read_text(), "other receipt")
+        self.assertFalse(list((self.root / ".palomar").glob(".token.*.new")))
+        self.assertEqual(sum(e[5] == "DELETE" for e in events), 2)
+
+    def test_unconfirmed_gist_never_verified_or_deleted(self):
+        _, marker, events = self.held(BAD_GIST="yes")
+        self.assertNotIn("verify_started", marker)
+        self.assertIn("abcdef123", marker)
+        self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE"])
+        self.assertIn("git/refs/tags", events[-1][6])
+
+    def test_edited_gist_untouched(self):
+        _, marker, events = self.held(EDITED_GIST="yes")
+        self.assertIn("receipt_saved", marker)
+        self.assertEqual(events[-1][5:], ["GET", "gists/abcdef123"])
+        self.assertEqual(sum(e[5] == "DELETE" for e in events), 1)
+
+    def check_group(self, phase, expected, sig="SIGINT"):
+        _, marker, events = self.held(INTERRUPT=phase, GROUP_SIGNAL=sig)
+        self.assertEqual((self.root / "survived").read_text(), phase)
+        self.assertEqual([e[-1].split("/")[-1] if e[0] == "curl" else e[5] for e in events], expected)
+        record = [json.loads(line) for line in marker.splitlines()]
+        self.assertEqual(sum("cleaned" in r for r in record), expected.count("DELETE"))
+        receipt = self.root / ".palomar/token"
+        if "verify" in expected:
+            self.assertIn({"phase":"verify_replied", "submission_id":SID}, record)
+            self.assertIn({"phase":"receipt_saved"}, record)
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(receipt.read_text()), dict(access_token=PRIVATE, submission_id=SID))
+        else:
+            self.assertNotIn("verify_started", marker)
+            self.assertFalse(receipt.exists())
+        return marker
+
+    def test_group_signal_during_submit(self):
+        self.check_group("submit", ["submit"])
+
+    def test_group_signal_during_tag(self):
+        marker = self.check_group("tag", ["submit", "POST", "GET", "DELETE"], "SIGHUP")
+        self.assertIn("tag_created", marker)
+        self.assertNotIn("gist_started", marker)
+
+    def test_group_signal_during_gist(self):
+        marker = self.check_group("gist", ["submit", "POST", "POST", "GET", "DELETE", "GET", "DELETE"],
+                                  "SIGTERM")
+        self.assertIn("abcdef123", marker)
+
+    def test_group_signal_during_verify(self):
+        self.check_group("verify", ["submit", "POST", "POST", "verify", "GET", "DELETE", "GET", "DELETE"])
+
+    def test_group_signal_during_tag_cleanup(self):
+        self.check_group("tag_cleanup", ["submit", "POST", "POST", "verify", "GET", "DELETE", "GET", "DELETE"])
+
+    def test_group_signal_during_gist_cleanup(self):
+        self.check_group("gist_cleanup", ["submit", "POST", "POST", "verify", "GET", "DELETE", "GET", "DELETE"])
+
     def check_interruption(self, sig):
         _, marker, events = self.held(SIGNAL=sig)
         self.assertIn("abcdef123", marker)
-        self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE", "DELETE"])
+        self.assertEqual([e[5] for e in events[1:]], ["POST", "POST", "GET", "DELETE", "GET", "DELETE"])
         self.assertFalse((self.root / ".palomar/token").exists())
 
     def test_terminate_after_gist(self):

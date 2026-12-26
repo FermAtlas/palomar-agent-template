@@ -85,10 +85,19 @@ def classify(name, code, stdout, stderr):
         raise VerificationError("unexpected checker")
     if code == 1:
         raise VerificationError(f"{name} rejected the export")
-    if name == "con-ron" and code == 0:
+    if code == 0:
         if valid_hoist(stderr) and len(stdout.splitlines()) == 1:
             # The normal verified verdict is still required on stdout.
             stderr = ""
+    # The pinned scheduler can announce hoisting before a capacity failure.
+    # Consume one first line only on the failure path. A note never grants
+    # acceptance, and every remaining line must belong to the same failure.
+    first, separator, rest = stderr.partition("\n")
+    noted_failure = code in (-6, 2, 3) and not stdout and separator and valid_hoist(first)
+    if noted_failure:
+        if "con-ron: stats:" in rest or rest.count("con-ron:") > 1:
+            raise VerificationError("con-ron mixed scheduling and failure diagnostics")
+        stderr = rest
     # Declaration names can appear in diagnostics. Never choose between
     # conflicting verdicts or promote a nonzero exit to acceptance.
     lines = [s for s in (stdout + "\n" + stderr).splitlines()
@@ -105,7 +114,10 @@ def classify(name, code, stdout, stderr):
         ):
             return None
         if code == 2 and line.startswith(("declined: ", "not implemented yet: ")):
-            return "size limit" if "does not fit a 64-bit word" in line else "unsupported feature"
+            if "does not fit a 64-bit word" in line:
+                return "size limit"
+            if not noted_failure:
+                return "unsupported feature"
         if code == 3 and line.startswith("error: fuel exhausted: "):
             return "fuel exhausted"
     raise VerificationError(f"{name} unexpected or ambiguous result (exit {code})")
